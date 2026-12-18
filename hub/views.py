@@ -8,6 +8,7 @@ from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
 from django.db.models import Count, Max, Q
+from django.db.models.deletion import ProtectedError
 from django.http import Http404
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -15,6 +16,7 @@ from django.utils.dateparse import parse_date
 
 from rest_framework import status, viewsets
 from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -117,6 +119,20 @@ def parse_bool(value, field):
     return value
 
 
+class StandardPagePagination(PageNumberPagination):
+    """Paginate list endpoints unless callers explicitly pass all=true."""
+
+    page_size = 10
+    page_size_query_param = "page_size"
+    max_page_size = 100
+
+    def paginate_queryset(self, queryset, request, view=None):
+        all_flag = str(request.query_params.get("all", "")).strip().lower()
+        if all_flag in ("1", "true", "yes"):
+            return None
+        return super().paginate_queryset(queryset, request, view=view)
+
+
 class CurrentUserView(APIView):
     permission_classes = (IsAuthenticated,)
 
@@ -127,6 +143,7 @@ class CurrentUserView(APIView):
 class SessionDayViewSet(viewsets.ModelViewSet):
     serializer_class = SessionDaySerializer
     permission_classes = (IsAuthenticated,)
+    pagination_class = StandardPagePagination
     http_method_names = ("get", "post", "head", "options")
 
     def get_permissions(self):
@@ -154,7 +171,7 @@ class SessionDayViewSet(viewsets.ModelViewSet):
         if day_type:
             queryset = queryset.filter(day_type=parse_day_type(day_type))
 
-        return queryset
+        return queryset.order_by("date", "id")
 
     def create(self, request, *args, **kwargs):
         day_date = parse_date(str(request.data.get("date", "")))
@@ -218,8 +235,12 @@ def ensure_manager(user, day):
         raise PermissionDenied("You cannot manage this session day.")
 
 
-def ensure_day_editable(day):
-    if day.status in (SessionDay.Status.LOCKED, SessionDay.Status.COMPLETED):
+def ensure_day_editable(day, slot=None):
+    if day.status == SessionDay.Status.LOCKED:
+        raise ValidationError("This session day is locked.")
+    if day.status == SessionDay.Status.COMPLETED and not (
+        slot and slot.status == SessionSlot.Status.POSTPONED
+    ):
         raise ValidationError("This session day is locked or completed.")
     if day.day_type == SessionDay.DayType.HOLIDAY:
         raise ValidationError("A holiday cannot have session assignments.")
@@ -231,7 +252,7 @@ class AssignSlotView(APIView):
     def post(self, request, session_id, slot_id):
         day, slot = get_day_and_slot(session_id, slot_id)
         ensure_manager(request.user, day)
-        ensure_day_editable(day)
+        ensure_day_editable(day, slot)
 
         # The frontend sends intern_id: null to unassign a slot.
         if "intern_id" in request.data and request.data["intern_id"] is None:
@@ -295,6 +316,7 @@ class AssignSlotView(APIView):
             raise PermissionDenied("You cannot change this intern's assignment.")
 
         old_intern = slot.intern
+        was_completed_day = day.status == SessionDay.Status.COMPLETED
         try:
             with transaction.atomic():
                 slot = SessionSlot.objects.select_for_update().get(pk=slot.pk)
@@ -302,6 +324,9 @@ class AssignSlotView(APIView):
                 slot.status = SessionSlot.Status.ASSIGNED
                 slot.assigned_by = request.user
                 slot.save(update_fields=("intern", "status", "assigned_by", "updated_at"))
+                if was_completed_day:
+                    day.status = SessionDay.Status.PLANNING
+                    day.save(update_fields=("status", "updated_at"))
         except IntegrityError:
             raise ValidationError(
                 {"intern_id": "This intern already has a slot on that day."}
@@ -1560,10 +1585,25 @@ class SettingsView(APIView):
 
         return Response(serializer.data)
 
+def _delete_user_account(user):
+    """Remove protected child references and delete a user account cleanly."""
+    with transaction.atomic():
+        ExtensionRequest.objects.filter(intern=user).delete()
+        PickerPick.objects.filter(intern=user).delete()
+        for team in ScrumTeam.objects.filter(leader=user).prefetch_related("members"):
+            replacement = team.members.exclude(pk=user.pk).first()
+            if replacement:
+                team.leader = replacement
+                team.save(update_fields=("leader",))
+            else:
+                team.delete()
+        user.delete()
+
+
 class AdvisorViewSet(viewsets.ModelViewSet):
     serializer_class = AdvisorReadSerializer
     permission_classes = (IsAuthenticated,)
-    http_method_names = ("get", "post", "patch", "head", "options")
+    http_method_names = ("get", "post", "patch", "delete", "head", "options")
 
     def get_queryset(self):
         queryset = AdvisorProfile.objects.select_related("user").annotate(
@@ -1657,6 +1697,13 @@ class AdvisorViewSet(viewsets.ModelViewSet):
                 raise ValidationError({"email": "That email is already in use."})
             profile.user.email = email
 
+        if request.data.get("password"):
+            try:
+                validate_password(request.data["password"], user=profile.user)
+            except DjangoValidationError as error:
+                raise ValidationError({"password": error.messages})
+            profile.user.set_password(request.data["password"])
+
         if "active" in request.data:
             profile.active = parse_bool(request.data["active"], "active")
             profile.user.is_active = profile.active
@@ -1680,6 +1727,35 @@ class AdvisorViewSet(viewsets.ModelViewSet):
 
         profile = self.get_queryset().get(pk=profile.pk)
         return Response(AdvisorReadSerializer(profile).data)
+
+    def destroy(self, request, *args, **kwargs):
+        profile = self.get_object()
+        if request.user.role != User.Role.ADMIN:
+            raise PermissionDenied("Only an admin can delete advisors.")
+        if profile.user_id == request.user.pk:
+            raise ValidationError("You cannot delete your own account.")
+
+        advisor_id = profile.pk
+        before = {
+            "name": profile.user.full_name,
+            "email": profile.user.email,
+            "queue_order": profile.queue_order,
+        }
+        try:
+            _delete_user_account(profile.user)
+        except ProtectedError:
+            raise ValidationError(
+                "Cannot delete this advisor because related records are protected."
+            )
+
+        record_audit(
+            request.user,
+            "advisor.deleted",
+            "advisor",
+            advisor_id,
+            before=before,
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class AdvisorOrderView(APIView):
@@ -1731,7 +1807,8 @@ class AdvisorOrderView(APIView):
 class InternViewSet(viewsets.ModelViewSet):
     serializer_class = InternReadSerializer
     permission_classes = (IsAuthenticated,)
-    http_method_names = ("get", "post", "patch", "head", "options")
+    pagination_class = StandardPagePagination
+    http_method_names = ("get", "post", "patch", "delete", "head", "options")
 
     def get_queryset(self):
         queryset = InternProfile.objects.select_related(
@@ -1757,16 +1834,28 @@ class InternViewSet(viewsets.ModelViewSet):
         )
 
         if self.request.user.role == User.Role.ADMIN:
-            return queryset
+            return queryset.order_by("rotation_order", "user__first_name", "user__last_name", "user_id")
         if self.request.user.role == User.Role.ADVISOR:
-            return queryset.filter(advisor__user=self.request.user)
-        return queryset.filter(user=self.request.user)
+            return queryset.filter(advisor__user=self.request.user).order_by(
+                "rotation_order", "user__first_name", "user__last_name", "user_id"
+            )
+        return queryset.filter(user=self.request.user).order_by("user_id")
 
     def create(self, request, *args, **kwargs):
-        if request.user.role != User.Role.ADMIN:
-            raise PermissionDenied("Only an admin can add students.")
+        if request.user.role not in (User.Role.ADMIN, User.Role.ADVISOR):
+            raise PermissionDenied("Only advisors and admins can add students.")
 
-        profile = self._create_student(request.data)
+        data = dict(request.data) if isinstance(request.data, dict) else request.data
+        if request.user.role == User.Role.ADVISOR:
+            requested_advisor_id = data.get("advisor_id") if isinstance(data, dict) else None
+            if requested_advisor_id and str(requested_advisor_id) != str(request.user.pk):
+                raise PermissionDenied(
+                    "Advisors can only add interns to their own group."
+                )
+            if isinstance(data, dict):
+                data["advisor_id"] = str(request.user.pk)
+
+        profile = self._create_student(data)
         profile = self.get_queryset().get(pk=profile.pk)
 
         record_audit(
@@ -1845,9 +1934,19 @@ class InternViewSet(viewsets.ModelViewSet):
         return profile
 
     def partial_update(self, request, *args, **kwargs):
+        if request.user.role not in (User.Role.ADMIN, User.Role.ADVISOR):
+            raise PermissionDenied("Only advisors and admins can edit student records.")
+
         profile = self.get_object()
-        if request.user.role != User.Role.ADMIN:
-            raise PermissionDenied("Only an admin can edit student records.")
+        if not user_can_manage_intern(request.user, profile.user):
+            raise PermissionDenied("You can only edit students in your own group.")
+
+        if (
+            request.user.role == User.Role.ADVISOR
+            and "advisor_id" in request.data
+            and str(request.data.get("advisor_id") or "") != str(request.user.pk)
+        ):
+            raise PermissionDenied("Advisors cannot move interns to another group.")
 
         before = {
             "advisor_id": str(profile.advisor_id) if profile.advisor_id else None,
@@ -1866,14 +1965,14 @@ class InternViewSet(viewsets.ModelViewSet):
                 raise ValidationError({"email": "That email is already in use."})
             profile.user.email = email
 
-        if "password" in request.data:
+        if request.data.get("password"):
             try:
                 validate_password(request.data["password"], user=profile.user)
             except DjangoValidationError as error:
                 raise ValidationError({"password": error.messages})
             profile.user.set_password(request.data["password"])
 
-        if "advisor_id" in request.data:
+        if request.user.role == User.Role.ADMIN and "advisor_id" in request.data:
             advisor_id = request.data["advisor_id"]
             profile.advisor = (
                 get_object_or_404(AdvisorProfile, user_id=parse_uuid(advisor_id, "advisor_id"))
@@ -1907,6 +2006,38 @@ class InternViewSet(viewsets.ModelViewSet):
 
         profile = self.get_queryset().get(pk=profile.pk)
         return Response(InternReadSerializer(profile).data)
+
+    def destroy(self, request, *args, **kwargs):
+        if request.user.role not in (User.Role.ADMIN, User.Role.ADVISOR):
+            raise PermissionDenied("Only advisors and admins can delete student records.")
+
+        profile = self.get_object()
+        if not user_can_manage_intern(request.user, profile.user):
+            raise PermissionDenied("You can only delete students in your own group.")
+
+        intern_id = profile.pk
+        advisor_scope = profile.advisor
+        before = {
+            "name": profile.user.full_name,
+            "email": profile.user.email,
+            "advisor_id": str(profile.advisor_id) if profile.advisor_id else None,
+        }
+        try:
+            _delete_user_account(profile.user)
+        except ProtectedError:
+            raise ValidationError(
+                "Cannot delete this student because related records are protected."
+            )
+
+        record_audit(
+            request.user,
+            "intern.deleted",
+            "intern",
+            intern_id,
+            before=before,
+            advisor_scope=advisor_scope,
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 class ImportInternsView(APIView):
     permission_classes = (IsAdmin,)
@@ -2721,3 +2852,267 @@ class HabitToggleView(APIView):
 
         habit = Habit.objects.prefetch_related("completions").get(pk=habit.pk)
         return Response(HabitSerializer(habit).data)
+
+
+def _get_requeue_data(user):
+    """Build Postponed & Needs Improvement queue items scoped by role."""
+    postponed_qs = SessionSlot.objects.filter(
+        status=SessionSlot.Status.POSTPONED,
+    ).select_related("day", "intern__intern_profile__advisor__user").order_by(
+        "day__date", "position"
+    )
+
+    needs_imp_qs = PresentationRecord.objects.filter(
+        status=PresentationRecord.Status.NEEDS_IMPROVEMENT,
+    ).select_related("intern__intern_profile__advisor__user").order_by("-updated_at")
+
+    if user.role == User.Role.ADVISOR:
+        postponed_qs = postponed_qs.filter(
+            Q(intern__intern_profile__advisor__user=user) | Q(intern__isnull=True)
+        )
+        needs_imp_qs = needs_imp_qs.filter(
+            intern__intern_profile__advisor__user=user
+        )
+
+    candidates_by_id = {}
+
+    def ensure_candidate(intern):
+        if not intern or not intern.is_active:
+            return None
+        profile = getattr(intern, "intern_profile", None)
+        if not profile or not profile.active:
+            return None
+        key = str(intern.pk)
+        if key not in candidates_by_id:
+            candidates_by_id[key] = {
+                "intern_id": key,
+                "intern_name": intern.full_name,
+                "intern_email": intern.email,
+                "advisor_id": str(profile.advisor_id) if profile.advisor_id else None,
+                "advisor_name": (
+                    profile.advisor.user.full_name if profile.advisor_id else None
+                ),
+                "sources": [],
+            }
+        return candidates_by_id[key]
+
+    postponed_slots = []
+    for slot in postponed_qs:
+        profile = (
+            getattr(slot.intern, "intern_profile", None) if slot.intern_id else None
+        )
+        postponed_slots.append({
+            "slot_id": str(slot.pk),
+            "session_id": str(slot.day_id),
+            "date": slot.day.date.isoformat(),
+            "position": slot.position,
+            "type": slot.type,
+            "day_status": slot.day.status,
+            "intern_id": str(slot.intern_id) if slot.intern_id else None,
+            "intern_name": slot.intern.full_name if slot.intern_id else None,
+            "advisor_name": (
+                profile.advisor.user.full_name
+                if profile and profile.advisor_id
+                else None
+            ),
+            "note": slot.note,
+        })
+        candidate = ensure_candidate(slot.intern)
+        if candidate:
+            candidate["sources"].append({
+                "kind": "postponed",
+                "label": f"Postponed · {slot.day.date.isoformat()} ({slot.type})",
+                "slot_id": str(slot.pk),
+                "session_id": str(slot.day_id),
+                "date": slot.day.date.isoformat(),
+            })
+
+    needs_improvement = []
+    for rec in needs_imp_qs:
+        profile = getattr(rec.intern, "intern_profile", None)
+        needs_improvement.append({
+            "id": str(rec.pk),
+            "intern_id": str(rec.intern_id),
+            "intern_name": rec.intern.full_name,
+            "intern_email": rec.intern.email,
+            "advisor_name": (
+                profile.advisor.user.full_name
+                if profile and profile.advisor_id
+                else None
+            ),
+            "stage": rec.stage,
+            "topic": rec.topic,
+            "feedback": rec.feedback,
+            "updated_at": rec.updated_at,
+        })
+        candidate = ensure_candidate(rec.intern)
+        if candidate:
+            candidate["sources"].append({
+                "kind": "needs_improvement",
+                "label": f"Needs Improvement · {rec.stage}",
+                "presentation_id": str(rec.pk),
+                "stage": rec.stage,
+            })
+
+    target_qs = (
+        SessionSlot.objects.filter(
+            Q(status=SessionSlot.Status.POSTPONED) | Q(intern__isnull=True)
+        )
+        .exclude(day__status=SessionDay.Status.LOCKED)
+        .exclude(day__day_type=SessionDay.DayType.HOLIDAY)
+        .select_related("day", "intern__intern_profile")
+        .order_by("day__date", "position")
+    )
+    if user.role == User.Role.ADVISOR:
+        target_qs = target_qs.filter(
+            Q(intern__isnull=True) | Q(intern__intern_profile__advisor__user=user)
+        )
+
+    target_slots = [
+        {
+            "slot_id": str(s.pk),
+            "session_id": str(s.day_id),
+            "date": s.day.date.isoformat(),
+            "day_type": s.day.get_day_type_display(),
+            "position": s.position,
+            "type": s.type,
+            "status": s.get_status_display(),
+            "intern_id": str(s.intern_id) if s.intern_id else None,
+            "intern_name": s.intern.full_name if s.intern_id else None,
+        }
+        for s in target_qs
+        if s.day.status != SessionDay.Status.COMPLETED
+        or s.status == SessionSlot.Status.POSTPONED
+    ]
+
+    return {
+        "candidates": list(candidates_by_id.values()),
+        "postponed_slots": postponed_slots,
+        "needs_improvement": needs_improvement,
+        "target_slots": target_slots,
+    }
+
+
+class RequeueListView(APIView):
+    permission_classes = (IsAdvisorOrAdmin,)
+
+    def get(self, request):
+        return Response(_get_requeue_data(request.user))
+
+
+class RequeuePickView(APIView):
+    permission_classes = (IsAdvisorOrAdmin,)
+
+    def post(self, request):
+        session_id = parse_uuid(
+            request.data.get("session_id") or request.data.get("sessionId"),
+            "session_id",
+        )
+        slot_id = parse_uuid(
+            request.data.get("slot_id") or request.data.get("slotId"),
+            "slot_id",
+        )
+        day, slot = get_day_and_slot(session_id, slot_id)
+        ensure_manager(request.user, day)
+        ensure_day_editable(day, slot)
+
+        if slot.status not in (
+            SessionSlot.Status.OPEN,
+            SessionSlot.Status.POSTPONED,
+        ) and slot.intern_id is not None:
+            raise ValidationError(
+                "Pick into a postponed slot or an unassigned open slot."
+            )
+
+        if slot.intern_id and not user_can_manage_intern(request.user, slot.intern):
+            raise PermissionDenied(
+                "You can only reassign postponed slots in your own group."
+            )
+
+        queue_data = _get_requeue_data(request.user)
+        eligible_ids = {
+            uuid.UUID(item["intern_id"]) for item in queue_data["candidates"]
+        }
+        if not eligible_ids:
+            raise ValidationError(
+                "There are no postponed or needs-improvement interns available to pick."
+            )
+
+        raw_intern_id = request.data.get("intern_id") or request.data.get("internId")
+        if raw_intern_id:
+            intern_uuid = parse_uuid(raw_intern_id, "intern_id")
+            intern = get_object_or_404(
+                User,
+                pk=intern_uuid,
+                role=User.Role.INTERN,
+                is_active=True,
+            )
+            if not user_can_manage_intern(request.user, intern):
+                raise PermissionDenied(
+                    "Advisors can only pick interns in their own group."
+                )
+            if intern_uuid not in eligible_ids:
+                raise ValidationError({
+                    "intern_id": "Choose an intern from the postponed or needs-improvement list."
+                })
+        else:
+            assigned_on_day = set(
+                day.slots.exclude(intern__isnull=True)
+                .exclude(pk=slot.pk)
+                .values_list("intern_id", flat=True)
+            )
+            pool_ids = [uid for uid in eligible_ids if uid not in assigned_on_day]
+            if not pool_ids:
+                raise ValidationError(
+                    "All interns in the postponed/needs-improvement list already have a slot on this day."
+                )
+            chosen_id = random.choice(pool_ids)
+            intern = get_object_or_404(User, pk=chosen_id)
+
+        old_intern = slot.intern
+        was_completed_day = day.status == SessionDay.Status.COMPLETED
+        try:
+            with transaction.atomic():
+                slot = SessionSlot.objects.select_for_update().get(pk=slot.pk)
+                slot.intern = intern
+                slot.status = SessionSlot.Status.ASSIGNED
+                slot.assigned_by = request.user
+                slot.save(update_fields=("intern", "status", "assigned_by", "updated_at"))
+                if was_completed_day:
+                    day.status = SessionDay.Status.PLANNING
+                    day.save(update_fields=("status", "updated_at"))
+        except IntegrityError:
+            raise ValidationError(
+                {"intern_id": "This intern already has a slot on that day."}
+            )
+
+        if old_intern and old_intern.pk != intern.pk:
+            create_notice(
+                old_intern,
+                "Your postponed slot was reassigned",
+                f"{day.date} · {slot.type}",
+                "/sessions",
+            )
+        create_notice(
+            intern,
+            "You were picked for a postponed morning session slot",
+            f"{day.date} · {slot.type}",
+            "/sessions",
+        )
+        record_audit(
+            request.user,
+            "requeue.picked",
+            "session_slot",
+            slot.pk,
+            after={
+                "intern_id": str(intern.pk),
+                "mode": "manual" if raw_intern_id else "random",
+            },
+            reason=request.data.get("reason", ""),
+        )
+
+        return Response({
+            "slot": SessionSlotSerializer(slot, context={"request": request}).data,
+            "picked_intern_id": str(intern.pk),
+            "picked_intern_name": intern.full_name,
+        })

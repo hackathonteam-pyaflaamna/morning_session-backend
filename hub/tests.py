@@ -130,6 +130,7 @@ class HubAPITests(APITestCase):
 
         settings_res = self.admin_client.get("/api/settings/")
         self.assertEqual(settings_res.status_code, 200)
+        self.assertEqual(settings_res.data["working_days"], [0, 1, 2, 3, 4, 5])
         self.assertEqual(
             self.admin_client.patch("/api/settings/", {"extension_limit": 3}, format="json").status_code,
             200,
@@ -179,9 +180,9 @@ class HubAPITests(APITestCase):
         )
 
         # Interns scoping, update & edge-case guards
-        self.assertEqual(len(self.admin_client.get("/api/interns/").data), 3)
-        self.assertEqual(len(self.advisor1_client.get("/api/interns/").data), 2)
-        self.assertEqual(len(self.intern1_client.get("/api/interns/").data), 1)
+        self.assertEqual(self.admin_client.get("/api/interns/").data["count"], 3)
+        self.assertEqual(self.advisor1_client.get("/api/interns/").data["count"], 2)
+        self.assertEqual(self.intern1_client.get("/api/interns/").data["count"], 1)
 
         self.assertEqual(
             self.admin_client.post(
@@ -258,6 +259,85 @@ class HubAPITests(APITestCase):
         self.assertEqual(imp_rollback.status_code, 400)
         self.assertFalse(User.objects.filter(email="int6@test.com").exists())
 
+        # Advisor can create, edit, and delete his own interns (but not others')
+        adv_created = self.advisor1_client.post(
+            "/api/interns/",
+            {"name": "Adv Intern", "email": "advint@test.com", "password": "StrongPass123!"},
+            format="json",
+        )
+        self.assertEqual(adv_created.status_code, 201)
+        self.assertEqual(adv_created.data["advisor_id"], self.adv1_id)
+        adv_int_id = adv_created.data["id"]
+
+        self.assertEqual(
+            self.advisor1_client.post(
+                "/api/interns/",
+                {"name": "Wrong Group", "email": "wg@test.com", "password": "StrongPass123!", "advisor_id": self.adv2_id},
+                format="json",
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.intern1_client.post(
+                "/api/interns/",
+                {"name": "No Perm", "email": "np@test.com", "password": "StrongPass123!"},
+                format="json",
+            ).status_code,
+            403,
+        )
+
+        adv_edited = self.advisor1_client.patch(
+            f"/api/interns/{adv_int_id}/",
+            {"name": "Adv Intern Updated", "active": False},
+            format="json",
+        )
+        self.assertEqual(adv_edited.status_code, 200)
+        self.assertEqual(adv_edited.data["name"], "Adv Intern Updated")
+        self.assertFalse(adv_edited.data["active"])
+
+        self.assertEqual(
+            self.advisor1_client.patch(
+                f"/api/interns/{adv_int_id}/",
+                {"advisor_id": self.adv2_id},
+                format="json",
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.advisor1_client.patch(
+                f"/api/interns/{self.int3_id}/",
+                {"name": "Other Group"},
+                format="json",
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.advisor1_client.delete(f"/api/interns/{self.int3_id}/").status_code,
+            404,
+        )
+        self.assertEqual(
+            self.intern1_client.delete(f"/api/interns/{adv_int_id}/").status_code,
+            403,
+        )
+        self.assertEqual(
+            self.advisor1_client.delete(f"/api/interns/{adv_int_id}/").status_code,
+            204,
+        )
+
+        # Admin can delete advisors & interns; advisor cannot delete advisors
+        self.assertEqual(
+            self.advisor1_client.delete(f"/api/advisors/{self.adv1_id}/").status_code,
+            403,
+        )
+        self.assertEqual(
+            self.admin_client.delete(f"/api/interns/{self.int2_id}/").status_code,
+            204,
+        )
+        self.assertEqual(
+            self.admin_client.delete(f"/api/advisors/{self.adv2_id}/").status_code,
+            204,
+        )
+
     def test_sessions_slots_extensions_holidays_notifications_audit_analytics(self):
         self._create_advisors_and_interns()
         today = timezone.localdate()
@@ -280,12 +360,15 @@ class HubAPITests(APITestCase):
             self.admin_client.post("/api/sessions/", {"date": day1.isoformat(), "day_type": "normal"}, format="json").status_code,
             400,
         )
-        self.assertEqual(
-            self.admin_client.post("/api/sessions/generate/", {"from": gen_start.isoformat(), "to": gen_end.isoformat()}, format="json").status_code,
-            201,
+        gen_res = self.admin_client.post(
+            "/api/sessions/generate/",
+            {"from": gen_start.isoformat(), "to": gen_end.isoformat()},
+            format="json",
         )
+        self.assertEqual(gen_res.status_code, 201)
+        self.assertEqual(gen_res.data["created_count"], 6)
         self.assertEqual(
-            len(self.admin_client.get(f"/api/sessions/?from={day1.isoformat()}&to={day1.isoformat()}&day_type=normal").data),
+            self.admin_client.get(f"/api/sessions/?from={day1.isoformat()}&to={day1.isoformat()}&day_type=normal").data["count"],
             1,
         )
 
@@ -735,3 +818,114 @@ class HubAPITests(APITestCase):
         self.assertEqual(len(listed.data), 10)
 
         self.assertEqual(self.intern1_client.delete(f"/api/habits/{habit_id}/").status_code, 204)
+
+    def test_requeue_postponed_and_needs_improvement(self):
+        self._create_advisors_and_interns()
+        today = timezone.localdate()
+        day1 = today + timedelta(days=3)
+        day2 = today + timedelta(days=4)
+
+        s1 = self.admin_client.post("/api/sessions/", {"date": day1.isoformat(), "day_type": "normal"}, format="json").data
+        s2 = self.admin_client.post("/api/sessions/", {"date": day2.isoformat(), "day_type": "normal"}, format="json").data
+
+        # Assign int1 on day1 and mark postponed
+        self.advisor1_client.post(f"/api/sessions/{s1['id']}/slots/{s1['slots'][0]['id']}/assign/", {"intern_id": self.int1_id}, format="json")
+        self.advisor1_client.post(f"/api/sessions/{s1['id']}/slots/{s1['slots'][0]['id']}/complete/", {"status": "postponed", "note": "Reschedule"}, format="json")
+
+        # Mark int2 as Needs Improvement in Presentations, int3 (adv2) also Needs Improvement
+        p2 = self.advisor1_client.post("/api/presentations/", {"internId": self.int2_id}, format="json").data
+        self.advisor1_client.post(f"/api/presentations/{p2['id']}/evaluate/", {"result": "Needs Improvement", "feedback": "Practice"}, format="json")
+        p3 = self.advisor2_client.post("/api/presentations/", {"internId": self.int3_id}, format="json").data
+        self.advisor2_client.post(f"/api/presentations/{p3['id']}/evaluate/", {"result": "Needs Improvement", "feedback": "Practice"}, format="json")
+
+        # Intern blocked
+        self.assertEqual(self.intern1_client.get("/api/requeue/").status_code, 403)
+
+        # Advisor1 sees only own group (int1 postponed + int2 needs improvement)
+        adv_q = self.advisor1_client.get("/api/requeue/")
+        self.assertEqual(adv_q.status_code, 200)
+        self.assertEqual(len(adv_q.data["postponed_slots"]), 1)
+        self.assertEqual(len(adv_q.data["needs_improvement"]), 1)
+        self.assertEqual({c["intern_id"] for c in adv_q.data["candidates"]}, {self.int1_id, self.int2_id})
+
+        # Admin sees all 3
+        adm_q = self.admin_client.get("/api/requeue/")
+        self.assertEqual(adm_q.status_code, 200)
+        self.assertEqual(len(adm_q.data["candidates"]), 3)
+
+        # Advisor1 picks int2 (from Needs Improvement) into day1's postponed slot
+        picked_manual = self.advisor1_client.post(
+            "/api/requeue/pick/",
+            {"session_id": s1["id"], "slot_id": s1["slots"][0]["id"], "intern_id": self.int2_id},
+            format="json",
+        )
+        self.assertEqual(picked_manual.status_code, 200)
+        self.assertEqual(picked_manual.data["picked_intern_id"], self.int2_id)
+        self.assertEqual(picked_manual.data["slot"]["status"], "Assigned")
+
+        # Advisor1 cannot pick adv2's intern (int3)
+        self.assertEqual(
+            self.advisor1_client.post(
+                "/api/requeue/pick/",
+                {"session_id": s2["id"], "slot_id": s2["slots"][0]["id"], "intern_id": self.int3_id},
+                format="json",
+            ).status_code,
+            403,
+        )
+
+        # Random pick from remaining queue into day2 open slot
+        picked_random = self.advisor1_client.post(
+            "/api/requeue/pick/",
+            {"session_id": s2["id"], "slot_id": s2["slots"][0]["id"]},
+            format="json",
+        )
+        self.assertEqual(picked_random.status_code, 200)
+        self.assertEqual(picked_random.data["picked_intern_id"], self.int2_id)
+
+    def test_sessions_and_interns_pagination(self):
+        self._create_advisors_and_interns()
+        today = timezone.localdate()
+        self.admin_client.post(
+            "/api/sessions/generate/",
+            {"from": (today + timedelta(days=1)).isoformat(), "to": (today + timedelta(days=5)).isoformat()},
+            format="json",
+        )
+
+        # Interns pagination
+        page1 = self.admin_client.get("/api/interns/?page=1&page_size=2")
+        self.assertEqual(page1.status_code, 200)
+        self.assertEqual(page1.data["count"], 3)
+        self.assertEqual(len(page1.data["results"]), 2)
+        self.assertIsNotNone(page1.data["next"])
+        self.assertIsNone(page1.data["previous"])
+
+        page2 = self.admin_client.get("/api/interns/?page=2&page_size=2")
+        self.assertEqual(page2.status_code, 200)
+        self.assertEqual(len(page2.data["results"]), 1)
+        self.assertIsNone(page2.data["next"])
+        self.assertIsNotNone(page2.data["previous"])
+
+        all_interns = self.admin_client.get("/api/interns/?all=true")
+        self.assertEqual(all_interns.status_code, 200)
+        self.assertIsInstance(all_interns.data, list)
+        self.assertEqual(len(all_interns.data), 3)
+
+        self.assertEqual(self.admin_client.get("/api/interns/?page=99&page_size=2").status_code, 404)
+
+        # Sessions pagination
+        all_sessions = self.admin_client.get("/api/sessions/?all=true")
+        self.assertEqual(all_sessions.status_code, 200)
+        total_sessions = len(all_sessions.data)
+        self.assertGreaterEqual(total_sessions, 4)
+
+        s_page1 = self.admin_client.get("/api/sessions/?page=1&page_size=2")
+        self.assertEqual(s_page1.status_code, 200)
+        self.assertEqual(s_page1.data["count"], total_sessions)
+        self.assertEqual(len(s_page1.data["results"]), 2)
+        self.assertIsNotNone(s_page1.data["next"])
+        self.assertIsNone(s_page1.data["previous"])
+
+        s_page2 = self.admin_client.get("/api/sessions/?page=2&page_size=2")
+        self.assertEqual(s_page2.status_code, 200)
+        self.assertIsNotNone(s_page2.data["previous"])
+        self.assertEqual(self.admin_client.get("/api/sessions/?page=99&page_size=2").status_code, 404)

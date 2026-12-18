@@ -351,7 +351,7 @@ class HubSettings(models.Model):
         if not self.random_slot_types:
             self.random_slot_types = RANDOM_SLOT_TYPES.copy()
         if not self.working_days:
-            self.working_days = [0, 1, 2, 3, 4]
+            self.working_days = [0, 1, 2, 3, 4, 5]
 
         self.pk = 1
         super().save(*args, **kwargs)

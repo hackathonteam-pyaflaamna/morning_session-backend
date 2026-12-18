@@ -37,6 +37,8 @@ from hub.views import (
     PresentationEvaluateView,
     PresentationScheduleView,
     PresentationViewSet,
+    RequeueListView,
+    RequeuePickView,
     ScrumGenerateView,
     ScrumTeamsView,
     SessionDayViewSet,
@@ -118,6 +120,9 @@ urlpatterns = [
     ),
 
     path("api/habits/<uuid:pk>/toggle/", HabitToggleView.as_view(), name="habit_toggle"),
+
+    path("api/requeue/", RequeueListView.as_view(), name="requeue_list"),
+    path("api/requeue/pick/", RequeuePickView.as_view(), name="requeue_pick"),
 
     path("api/", include(router.urls)),
 ]
