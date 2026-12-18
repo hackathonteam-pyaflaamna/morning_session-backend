@@ -57,6 +57,7 @@ class CurrentUserSerializer(serializers.ModelSerializer):
 class SessionSlotSerializer(serializers.ModelSerializer):
     intern_id = serializers.SerializerMethodField()
     intern_name = serializers.SerializerMethodField()
+    advisor_id = serializers.SerializerMethodField()
     advisor_name = serializers.SerializerMethodField()
     assigned = serializers.SerializerMethodField()
     status = serializers.SerializerMethodField()
@@ -69,6 +70,7 @@ class SessionSlotSerializer(serializers.ModelSerializer):
             "type",
             "intern_id",
             "intern_name",
+            "advisor_id",
             "advisor_name",
             "assigned",
             "status",
@@ -85,6 +87,16 @@ class SessionSlotSerializer(serializers.ModelSerializer):
         request = self.context.get("request")
         if obj.intern_id and can_view_intern(request, obj.intern):
             return obj.intern.full_name
+        return None
+
+    def get_advisor_id(self, obj):
+        request = self.context.get("request")
+        if not obj.intern_id or not can_view_intern(request, obj.intern):
+            return None
+
+        profile = getattr(obj.intern, "intern_profile", None)
+        if profile and profile.advisor_id:
+            return str(profile.advisor_id)
         return None
 
     def get_advisor_name(self, obj):

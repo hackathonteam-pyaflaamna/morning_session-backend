@@ -392,7 +392,9 @@ class HubAPITests(APITestCase):
 
         priv = self.intern1_client.get(f"/api/sessions/{sess1_id}/")
         self.assertEqual(priv.data["slots"][0]["intern_id"], self.int1_id)
+        self.assertEqual(priv.data["slots"][0]["advisor_id"], self.adv1_id)
         self.assertIsNone(priv.data["slots"][1]["intern_id"])
+        self.assertIsNone(priv.data["slots"][1]["advisor_id"])
         self.assertTrue(priv.data["slots"][1]["assigned"])
 
         self.assertEqual(
