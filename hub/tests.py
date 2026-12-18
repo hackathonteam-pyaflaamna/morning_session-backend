@@ -1115,3 +1115,51 @@ class HubAPITests(APITestCase):
         self.assertEqual(next_res.status_code, 200)
         self.assertGreaterEqual(next_res.data["session"]["date"], timezone.localdate().isoformat())
         self.assertGreater(next_res.data["assigned_count"], 0)
+
+        # Advisors can auto-generate morning sessions and reschedule scheduled days; interns remain blocked
+        adv_gen_day = end + timedelta(days=4)
+        while adv_gen_day.weekday() == 6:
+            adv_gen_day += timedelta(days=1)
+        self.assertEqual(
+            self.intern1_client.post(
+                "/api/sessions/generate/",
+                {"from": adv_gen_day.isoformat(), "to": adv_gen_day.isoformat(), "day_type": "normal"},
+                format="json",
+            ).status_code,
+            403,
+        )
+        adv_gen = self.advisor1_client.post(
+            "/api/sessions/generate/",
+            {"from": adv_gen_day.isoformat(), "to": adv_gen_day.isoformat(), "day_type": "normal"},
+            format="json",
+        )
+        self.assertEqual(adv_gen.status_code, 201)
+        self.assertEqual(adv_gen.data["created_count"], 1)
+        adv_sess_id = adv_gen.data["sessions"][0]["id"]
+
+        # Reschedule guard: Sunday rejected, past date rejected, valid future workday succeeds
+        next_sunday = adv_gen_day + timedelta(days=(6 - adv_gen_day.weekday()) % 7 or 7)
+        self.assertEqual(
+            self.advisor1_client.post(
+                f"/api/sessions/{adv_sess_id}/reschedule/",
+                {"date": next_sunday.isoformat()},
+                format="json",
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.advisor1_client.post(
+                f"/api/sessions/{adv_sess_id}/reschedule/",
+                {"date": yesterday.isoformat()},
+                format="json",
+            ).status_code,
+            400,
+        )
+        moved_date = next_sunday + timedelta(days=1)
+        rescheduled = self.advisor1_client.post(
+            f"/api/sessions/{adv_sess_id}/reschedule/",
+            {"date": moved_date.isoformat(), "reason": "Holiday shift"},
+            format="json",
+        )
+        self.assertEqual(rescheduled.status_code, 200)
+        self.assertEqual(rescheduled.data["date"], moved_date.isoformat())

@@ -149,7 +149,7 @@ class SessionDayViewSet(viewsets.ModelViewSet):
 
     def get_permissions(self):
         if self.action == "create":
-            return [IsAdmin()]
+            return [IsAdvisorOrAdmin()]
         return super().get_permissions()
 
     def get_queryset(self):
@@ -194,7 +194,7 @@ class SessionDayViewSet(viewsets.ModelViewSet):
 
 
 class GenerateSessionsView(APIView):
-    permission_classes = (IsAdmin,)
+    permission_classes = (IsAdvisorOrAdmin,)
 
     def post(self, request):
         start = parse_date(str(request.data.get("from", "")))
@@ -523,9 +523,6 @@ class AutoFillNextDayView(APIView):
             )
 
             if day is None:
-                if request.user.role != User.Role.ADMIN:
-                    raise ValidationError("No upcoming normal session with open slots found.")
-
                 working_days = set(get_settings().working_days)
                 holiday_dates = set(
                     Holiday.objects.filter(date__gte=today).values_list("date", flat=True)
@@ -552,7 +549,7 @@ class AutoFillNextDayView(APIView):
 
             ensure_manager(request.user, day)
             ensure_day_editable(day)
-            assigned_slots = auto_fill_session_day(day, request.user, advisor_user=request.user)
+            assigned_slots = auto_fill_session_day(day, request.user)
 
         record_audit(
             request.user,
@@ -571,6 +568,68 @@ class AutoFillNextDayView(APIView):
             ).data,
             "assigned_count": len(assigned_slots),
         })
+
+
+class RescheduleSessionView(APIView):
+    permission_classes = (IsAdvisorOrAdmin,)
+
+    def post(self, request, session_id):
+        day = get_object_or_404(SessionDay, pk=session_id)
+        ensure_manager(request.user, day)
+        ensure_day_editable(day)
+
+        new_date = parse_date(str(request.data.get("date", "")))
+        if not new_date:
+            raise ValidationError({"date": "Use YYYY-MM-DD."})
+        if new_date < timezone.localdate():
+            raise ValidationError({"date": "Choose today or a future date."})
+        if new_date == day.date:
+            raise ValidationError({"date": "Session is already scheduled on this date."})
+        if Holiday.objects.filter(date=new_date).exists():
+            raise ValidationError({"date": "Cannot reschedule onto a holiday."})
+        if new_date.weekday() not in set(get_settings().working_days):
+            raise ValidationError({"date": "Cannot reschedule onto a non-working day."})
+
+        reason = str(request.data.get("reason") or "").strip()
+
+        with transaction.atomic():
+            day = SessionDay.objects.select_for_update().get(pk=day.pk)
+            ensure_day_editable(day)
+            if SessionDay.objects.filter(date=new_date).exclude(pk=day.pk).exists():
+                raise ValidationError({"date": "A session is already scheduled on that date."})
+
+            old_date = day.date
+            day.date = new_date
+            day.save(update_fields=("date", "updated_at"))
+
+            Attendance.objects.filter(day=day).update(day=None)
+            Attendance.objects.filter(date=new_date, day__isnull=True).update(day=day)
+
+            assigned_interns = User.objects.filter(
+                session_slots__day=day
+            ).distinct()
+            for intern_user in assigned_interns:
+                create_notice(
+                    intern_user,
+                    "Morning session rescheduled",
+                    f"Moved from {old_date} to {new_date}",
+                    "/sessions",
+                )
+
+        record_audit(
+            request.user,
+            "session.rescheduled",
+            "session_day",
+            day.pk,
+            before={"date": old_date.isoformat()},
+            after={"date": new_date.isoformat()},
+            reason=reason,
+        )
+
+        day.refresh_from_db()
+        return Response(
+            SessionDaySerializer(day, context={"request": request}).data
+        )
 
 class SwapAssignmentsView(APIView):
     permission_classes = (IsAdvisorOrAdmin,)
