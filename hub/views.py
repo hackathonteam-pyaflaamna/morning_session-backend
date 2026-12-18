@@ -599,20 +599,44 @@ class RescheduleSessionView(APIView):
                 raise ValidationError({"date": "A session is already scheduled on that date."})
 
             old_date = day.date
+            assigned_interns = list(
+                User.objects.filter(session_slots__day=day).distinct()
+            )
+            cleared_count = day.slots.exclude(intern__isnull=True).count()
+
+            day.slots.update(
+                intern=None,
+                status=SessionSlot.Status.OPEN,
+                assigned_by=None,
+                completed_by=None,
+                note="",
+            )
+            if day.day_type == SessionDay.DayType.RANDOM:
+                PickerPick.objects.filter(day=day).delete()
+                run = PickerRun.objects.filter(day=day).first()
+                if run:
+                    run.current_index = 0
+                    clear_pending_spin(run)
+                    run.save(update_fields=(
+                        "current_index",
+                        "pending_spin_id",
+                        "pending_winner",
+                        "pending_slot_index",
+                        "pending_expires_at",
+                    ))
+
             day.date = new_date
-            day.save(update_fields=("date", "updated_at"))
+            day.status = SessionDay.Status.PLANNING
+            day.save(update_fields=("date", "status", "updated_at"))
 
             Attendance.objects.filter(day=day).update(day=None)
             Attendance.objects.filter(date=new_date, day__isnull=True).update(day=day)
 
-            assigned_interns = User.objects.filter(
-                session_slots__day=day
-            ).distinct()
             for intern_user in assigned_interns:
                 create_notice(
                     intern_user,
                     "Morning session rescheduled",
-                    f"Moved from {old_date} to {new_date}",
+                    f"Moved from {old_date} to {new_date} · assigned slots were cleared",
                     "/sessions",
                 )
 
@@ -621,8 +645,8 @@ class RescheduleSessionView(APIView):
             "session.rescheduled",
             "session_day",
             day.pk,
-            before={"date": old_date.isoformat()},
-            after={"date": new_date.isoformat()},
+            before={"date": old_date.isoformat(), "assigned_slots": cleared_count},
+            after={"date": new_date.isoformat(), "assigned_slots": 0},
             reason=reason,
         )
 

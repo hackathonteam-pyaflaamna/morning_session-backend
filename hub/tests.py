@@ -1163,3 +1163,4 @@ class HubAPITests(APITestCase):
         )
         self.assertEqual(rescheduled.status_code, 200)
         self.assertEqual(rescheduled.data["date"], moved_date.isoformat())
+        self.assertTrue(all(slot["intern_id"] is None and slot["status"] == "Unassigned" for slot in rescheduled.data["slots"]))
