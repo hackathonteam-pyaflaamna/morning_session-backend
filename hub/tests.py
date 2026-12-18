@@ -1164,3 +1164,9 @@ class HubAPITests(APITestCase):
         self.assertEqual(rescheduled.status_code, 200)
         self.assertEqual(rescheduled.data["date"], moved_date.isoformat())
         self.assertTrue(all(slot["intern_id"] is None and slot["status"] == "Unassigned" for slot in rescheduled.data["slots"]))
+
+        # Remove scheduled session day (only managers, blocks interns)
+        self.assertEqual(self.intern1_client.delete(f"/api/sessions/{adv_sess_id}/").status_code, 403)
+        deleted = self.advisor1_client.delete(f"/api/sessions/{adv_sess_id}/")
+        self.assertEqual(deleted.status_code, 204)
+        self.assertFalse(SessionDay.objects.filter(pk=adv_sess_id).exists())

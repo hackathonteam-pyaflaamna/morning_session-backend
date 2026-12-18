@@ -145,10 +145,10 @@ class SessionDayViewSet(viewsets.ModelViewSet):
     serializer_class = SessionDaySerializer
     permission_classes = (IsAuthenticated,)
     pagination_class = StandardPagePagination
-    http_method_names = ("get", "post", "head", "options")
+    http_method_names = ("get", "post", "delete", "head", "options")
 
     def get_permissions(self):
-        if self.action == "create":
+        if self.action in ("create", "destroy"):
             return [IsAdvisorOrAdmin()]
         return super().get_permissions()
 
@@ -191,6 +191,47 @@ class SessionDayViewSet(viewsets.ModelViewSet):
 
         data = self.get_serializer(day).data
         return Response(data, status=status.HTTP_201_CREATED)
+
+    def destroy(self, request, *args, **kwargs):
+        day = self.get_object()
+        ensure_manager(request.user, day)
+        if day.status in (SessionDay.Status.LOCKED, SessionDay.Status.COMPLETED):
+            raise ValidationError("Locked or completed session days cannot be removed.")
+        if day.day_type == SessionDay.DayType.HOLIDAY:
+            raise ValidationError("Remove the holiday in Administration to delete this day.")
+
+        with transaction.atomic():
+            day = SessionDay.objects.select_for_update().get(pk=day.pk)
+            if day.status in (SessionDay.Status.LOCKED, SessionDay.Status.COMPLETED):
+                raise ValidationError("Locked or completed session days cannot be removed.")
+            old_date = day.date
+            day_id = day.pk
+            cleared_count = day.slots.exclude(intern__isnull=True).count()
+            assigned_interns = list(
+                User.objects.filter(session_slots__day=day).distinct()
+            )
+
+            Attendance.objects.filter(day=day).update(day=None)
+            PickerPick.objects.filter(day=day).delete()
+            ExtensionRequest.objects.filter(session_day=day).delete()
+            day.delete()
+
+        for intern_user in assigned_interns:
+            create_notice(
+                intern_user,
+                "Morning session removed",
+                f"Scheduled session on {old_date} was cancelled",
+                "/sessions",
+            )
+
+        record_audit(
+            request.user,
+            "session.deleted",
+            "session_day",
+            day_id,
+            before={"date": old_date.isoformat(), "assigned_slots": cleared_count},
+        )
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
 
 class GenerateSessionsView(APIView):
