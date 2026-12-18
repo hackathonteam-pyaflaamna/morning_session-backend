@@ -1105,3 +1105,11 @@ class HubAPITests(APITestCase):
         counts = {uid: all_assigned.count(uid) for uid in set(all_assigned)}
         self.assertEqual(len(counts), 12)
         self.assertLessEqual(max(counts.values()) - min(counts.values()), 1)
+
+        # Past day with open slots must be ignored by auto-fill-next; it targets >= today
+        yesterday = timezone.localdate() - timedelta(days=1)
+        self.admin_client.post("/api/sessions/", {"date": yesterday.isoformat(), "day_type": "normal"}, format="json")
+        next_res = self.admin_client.post("/api/sessions/auto-fill-next/", {}, format="json")
+        self.assertEqual(next_res.status_code, 200)
+        self.assertGreaterEqual(next_res.data["session"]["date"], timezone.localdate().isoformat())
+        self.assertGreater(next_res.data["assigned_count"], 0)

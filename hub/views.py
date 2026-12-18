@@ -497,6 +497,81 @@ class AutoFillSessionView(APIView):
             "assigned_count": len(assigned_slots),
         })
 
+
+class AutoFillNextDayView(APIView):
+    permission_classes = (IsAdvisorOrAdmin,)
+
+    def post(self, request):
+        today = timezone.localdate()
+
+        with transaction.atomic():
+            day_id = (
+                SessionDay.objects.filter(
+                    date__gte=today,
+                    day_type=SessionDay.DayType.NORMAL,
+                    slots__intern__isnull=True,
+                )
+                .exclude(status__in=(SessionDay.Status.LOCKED, SessionDay.Status.COMPLETED))
+                .order_by("date")
+                .values_list("pk", flat=True)
+                .first()
+            )
+            day = (
+                SessionDay.objects.select_for_update().filter(pk=day_id).first()
+                if day_id
+                else None
+            )
+
+            if day is None:
+                if request.user.role != User.Role.ADMIN:
+                    raise ValidationError("No upcoming normal session with open slots found.")
+
+                working_days = set(get_settings().working_days)
+                holiday_dates = set(
+                    Holiday.objects.filter(date__gte=today).values_list("date", flat=True)
+                )
+                existing_dates = set(
+                    SessionDay.objects.filter(date__gte=today).values_list("date", flat=True)
+                )
+                target_date = None
+                for offset in range(60):
+                    candidate = today + timedelta(days=offset)
+                    if (
+                        candidate.weekday() in working_days
+                        and candidate not in holiday_dates
+                        and candidate not in existing_dates
+                    ):
+                        target_date = candidate
+                        break
+
+                if target_date is None:
+                    raise ValidationError("No available upcoming working days found.")
+
+                day, _ = create_session_day(target_date, request.user, SessionDay.DayType.NORMAL)
+                day = SessionDay.objects.select_for_update().get(pk=day.pk)
+
+            ensure_manager(request.user, day)
+            ensure_day_editable(day)
+            assigned_slots = auto_fill_session_day(day, request.user, advisor_user=request.user)
+
+        record_audit(
+            request.user,
+            "session.auto_filled",
+            "session_day",
+            day.pk,
+            after={"assigned_count": len(assigned_slots), "mode": "next_day"},
+            reason=request.data.get("reason", ""),
+        )
+
+        day.refresh_from_db()
+        return Response({
+            "session": SessionDaySerializer(
+                day,
+                context={"request": request},
+            ).data,
+            "assigned_count": len(assigned_slots),
+        })
+
 class SwapAssignmentsView(APIView):
     permission_classes = (IsAdvisorOrAdmin,)
 

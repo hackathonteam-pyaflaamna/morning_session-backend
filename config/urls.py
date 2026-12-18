@@ -14,6 +14,7 @@ from hub.views import (
     AnalyticsView,
     AssignSlotView,
     AuditLogView,
+    AutoFillNextDayView,
     AutoFillSessionView,
     CompleteSlotView,
     CurrentUserView,
@@ -70,6 +71,7 @@ urlpatterns = [
     path("api/auth/me/", CurrentUserView.as_view(), name="current_user"),
 
     path("api/sessions/generate/", GenerateSessionsView.as_view(), name="generate_sessions"),
+    path("api/sessions/auto-fill-next/", AutoFillNextDayView.as_view(), name="auto_fill_next"),
     path("api/advisors/order/", AdvisorOrderView.as_view(), name="advisor_order"),
     path("api/interns/import/", ImportInternsView.as_view(), name="import_interns"),
     path("api/extensions/<uuid:pk>/decision/", ExtensionDecisionView.as_view(), name="extension_decision"),
