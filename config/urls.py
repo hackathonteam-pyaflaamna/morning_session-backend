@@ -17,6 +17,7 @@ from hub.views import (
     AutoFillSessionView,
     CompleteSlotView,
     CurrentUserView,
+    DailyAttendanceView,
     ExtensionDecisionView,
     ExtensionRequestViewSet,
     GenerateSessionsView,
@@ -96,6 +97,7 @@ urlpatterns = [
     path("api/picker/spin/", PickerSpinView.as_view(), name="picker_spin"),
     path("api/picker/confirm/", PickerConfirmView.as_view(), name="picker_confirm"),
     path("api/picker/undo/", PickerUndoView.as_view(), name="picker_undo"),
+    path("api/attendance/", DailyAttendanceView.as_view(), name="daily_attendance"),
 
     path("api/notifications/read-all/", NotificationReadAllView.as_view(), name="notifications_read_all"),
     path("api/notifications/<uuid:pk>/", NotificationReadView.as_view(), name="notification_read"),

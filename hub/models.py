@@ -365,8 +365,11 @@ class Attendance(models.Model):
     day = models.ForeignKey(
         SessionDay,
         related_name="attendance",
+        null=True,
+        blank=True,
         on_delete=models.CASCADE,
     )
+    date = models.DateField(db_index=True)
     intern = models.ForeignKey(
         User,
         related_name="attendance_records",
@@ -386,8 +389,8 @@ class Attendance(models.Model):
         ordering = ("intern__last_name", "intern__first_name")
         constraints = [
             models.UniqueConstraint(
-                fields=("day", "intern"),
-                name="unique_attendance_per_intern_day",
+                fields=("date", "intern"),
+                name="unique_attendance_per_intern_date",
             )
         ]
 

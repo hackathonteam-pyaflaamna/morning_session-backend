@@ -972,7 +972,7 @@ class PickerStateView(APIView):
 
         run, _ = PickerRun.objects.get_or_create(day=day)
         present_by_id = dict(
-            Attendance.objects.filter(day=day).values_list("intern_id", "present")
+            Attendance.objects.filter(Q(day=day) | Q(date=day.date)).values_list("intern_id", "present")
         )
         profiles = InternProfile.objects.filter(
             active=True,
@@ -1031,6 +1031,117 @@ class PickerStateView(APIView):
         })
 
 
+def _parse_optional_attendance_date(raw_value):
+    if not raw_value:
+        return timezone.localdate()
+    parsed = parse_date(str(raw_value))
+    if not parsed:
+        raise ValidationError({"date": "Use YYYY-MM-DD."})
+    return parsed
+
+
+def _active_intern_profiles_for_user(user):
+    profiles = (
+        InternProfile.objects.filter(
+            active=True,
+            user__is_active=True,
+            advisor__active=True,
+        )
+        .select_related("user", "advisor__user")
+        .order_by("rotation_order", "user__first_name", "user__last_name", "user_id")
+    )
+    if user.role == User.Role.ADVISOR:
+        profiles = profiles.filter(advisor__user=user)
+    return profiles
+
+
+def _save_attendance_for_date(user, day_date, present_ids_raw, day=None):
+    if not isinstance(present_ids_raw, list):
+        raise ValidationError({"present_ids": "Provide an array of student IDs."})
+
+    profiles = list(_active_intern_profiles_for_user(user))
+    allowed_ids = {str(profile.user_id) for profile in profiles}
+    if any(str(student_id) not in allowed_ids for student_id in present_ids_raw):
+        raise PermissionDenied("You can only edit attendance for your own group.")
+
+    present_ids = {str(student_id) for student_id in present_ids_raw}
+    resolved_day = day if day is not None else SessionDay.objects.filter(date=day_date).first()
+    with transaction.atomic():
+        for profile in profiles:
+            Attendance.objects.update_or_create(
+                date=day_date,
+                intern=profile.user,
+                defaults={
+                    "day": resolved_day,
+                    "present": str(profile.user_id) in present_ids,
+                    "marked_by": user,
+                },
+            )
+    return present_ids
+
+
+def _build_attendance_payload(user, day_date):
+    profiles = list(_active_intern_profiles_for_user(user))
+    day = SessionDay.objects.filter(date=day_date).first()
+    att_filter = Q(date=day_date) | Q(day=day) if day else Q(date=day_date)
+    records_by_intern = {
+        row.intern_id: row
+        for row in Attendance.objects.filter(att_filter).select_related("marked_by")
+    }
+    attendance_rows = []
+    present_count = 0
+    for profile in profiles:
+        rec = records_by_intern.get(profile.user_id)
+        is_present = bool(rec and rec.present)
+        if is_present:
+            present_count += 1
+        attendance_rows.append({
+            "intern_id": str(profile.user_id),
+            "intern_name": profile.user.full_name,
+            "intern_email": profile.user.email,
+            "advisor_id": str(profile.advisor_id) if profile.advisor_id else None,
+            "advisor_name": profile.advisor.user.full_name if profile.advisor_id else None,
+            "present": is_present,
+            "marked_by": rec.marked_by.full_name if rec and rec.marked_by_id else None,
+            "updated_at": rec.updated_at if rec else None,
+        })
+
+    return {
+        "date": day_date.isoformat(),
+        "session_id": str(day.pk) if day else None,
+        "day_type": day.get_day_type_display() if day else None,
+        "present_count": present_count,
+        "total_count": len(attendance_rows),
+        "attendance": attendance_rows,
+    }
+
+
+class DailyAttendanceView(APIView):
+    permission_classes = (IsAdvisorOrAdmin,)
+
+    def get(self, request):
+        day_date = _parse_optional_attendance_date(request.query_params.get("date"))
+        return Response(_build_attendance_payload(request.user, day_date))
+
+    def put(self, request):
+        day_date = _parse_optional_attendance_date(
+            request.data.get("date") or request.query_params.get("date")
+        )
+        present_ids = _save_attendance_for_date(
+            request.user,
+            day_date,
+            request.data.get("present_ids"),
+        )
+        record_audit(
+            request.user,
+            "attendance.updated",
+            "attendance",
+            day_date.isoformat(),
+            after={"date": day_date.isoformat(), "present_count": len(present_ids)},
+        )
+        return Response(_build_attendance_payload(request.user, day_date))
+
+
 class PickerAttendanceView(APIView):
     permission_classes = (IsAuthenticated,)
 
@@ -1039,36 +1150,12 @@ class PickerAttendanceView(APIView):
         ensure_random_day(day)
         ensure_picker_manager(request.user, day)
 
-        present_ids = request.data.get("present_ids")
-        if not isinstance(present_ids, list):
-            raise ValidationError({"present_ids": "Provide an array of student IDs."})
-
-        profiles = InternProfile.objects.filter(
-            active=True,
-            user__is_active=True,
-            advisor__active=True,
+        present_ids = _save_attendance_for_date(
+            request.user,
+            day.date,
+            request.data.get("present_ids"),
+            day=day,
         )
-        if request.user.role == User.Role.ADVISOR:
-            profiles = profiles.filter(advisor__user=request.user)
-
-        allowed_ids = {str(profile.user_id) for profile in profiles}
-        if any(str(student_id) not in allowed_ids for student_id in present_ids):
-            raise PermissionDenied("You can only edit attendance for your own group.")
-
-        present_ids = {str(student_id) for student_id in present_ids}
-        with transaction.atomic():
-            day = SessionDay.objects.select_for_update().get(pk=day.pk)
-            ensure_picker_manager(request.user, day)
-
-            for profile in profiles:
-                Attendance.objects.update_or_create(
-                    day=day,
-                    intern=profile.user,
-                    defaults={
-                        "present": str(profile.user_id) in present_ids,
-                        "marked_by": request.user,
-                    },
-                )
 
         record_audit(
             request.user,
@@ -1078,7 +1165,7 @@ class PickerAttendanceView(APIView):
             after={"present_count": len(present_ids)},
         )
 
-        rows = Attendance.objects.filter(day=day).select_related("intern")
+        rows = Attendance.objects.filter(Q(day=day) | Q(date=day.date)).select_related("intern")
         if request.user.role == User.Role.ADVISOR:
             rows = rows.filter(intern__intern_profile__advisor__user=request.user)
 
@@ -1133,7 +1220,7 @@ class PickerSpinView(APIView):
                 raise ValidationError("All picker slots have been confirmed.")
 
             present_ids = set(
-                Attendance.objects.filter(day=day, present=True)
+                Attendance.objects.filter(Q(day=day) | Q(date=day.date), present=True)
                 .values_list("intern_id", flat=True)
             )
             unavailable_ids = set(day.picker_picks.values_list("intern_id", flat=True))
@@ -1256,7 +1343,7 @@ class PickerConfirmView(APIView):
             winner = run.pending_winner
 
             if not Attendance.objects.filter(
-                day=day,
+                Q(day=day) | Q(date=day.date),
                 intern=winner,
                 present=True,
             ).exists():
@@ -2854,8 +2941,22 @@ class HabitToggleView(APIView):
         return Response(HabitSerializer(habit).data)
 
 
-def _get_requeue_data(user):
-    """Build Postponed & Needs Improvement queue items scoped by role."""
+def _resolve_requeue_attendance_date(user, target_slots, requested_date=None):
+    allowed_ids = _active_intern_profiles_for_user(user).values_list("user_id", flat=True)
+    if requested_date and Attendance.objects.filter(date=requested_date, intern_id__in=allowed_ids).exists():
+        return requested_date
+    today = timezone.localdate()
+    if Attendance.objects.filter(date=today, intern_id__in=allowed_ids).exists():
+        return today
+    for slot in target_slots:
+        slot_date = parse_date(slot["date"])
+        if slot_date and Attendance.objects.filter(date=slot_date, intern_id__in=allowed_ids).exists():
+            return slot_date
+    return requested_date or today
+
+
+def _get_requeue_data(user, attendance_date=None):
+    """Build Postponed & Needs Improvement queue items (or present fallback) scoped by role."""
     postponed_qs = SessionSlot.objects.filter(
         status=SessionSlot.Status.POSTPONED,
     ).select_related("day", "intern__intern_profile__advisor__user").order_by(
@@ -2985,8 +3086,42 @@ def _get_requeue_data(user):
         or s.status == SessionSlot.Status.POSTPONED
     ]
 
+    requeue_candidates = list(candidates_by_id.values())
+    resolved_att_date = _resolve_requeue_attendance_date(user, target_slots, attendance_date)
+    present_user_ids = set(
+        Attendance.objects.filter(date=resolved_att_date, present=True)
+        .values_list("intern_id", flat=True)
+    )
+    present_candidates = [
+        {
+            "intern_id": str(profile.user_id),
+            "intern_name": profile.user.full_name,
+            "intern_email": profile.user.email,
+            "advisor_id": str(profile.advisor_id) if profile.advisor_id else None,
+            "advisor_name": (
+                profile.advisor.user.full_name if profile.advisor_id else None
+            ),
+            "sources": [
+                {
+                    "kind": "present",
+                    "label": f"Present · {resolved_att_date.isoformat()}",
+                    "date": resolved_att_date.isoformat(),
+                }
+            ],
+        }
+        for profile in _active_intern_profiles_for_user(user)
+        if profile.user_id in present_user_ids
+    ]
+
+    pool_mode = "requeue" if requeue_candidates else "present"
+    candidates = requeue_candidates if requeue_candidates else present_candidates
+
     return {
-        "candidates": list(candidates_by_id.values()),
+        "candidates": candidates,
+        "requeue_candidates": requeue_candidates,
+        "present_candidates": present_candidates,
+        "pool_mode": pool_mode,
+        "attendance_date": resolved_att_date.isoformat(),
         "postponed_slots": postponed_slots,
         "needs_improvement": needs_improvement,
         "target_slots": target_slots,
@@ -2997,7 +3132,9 @@ class RequeueListView(APIView):
     permission_classes = (IsAdvisorOrAdmin,)
 
     def get(self, request):
-        return Response(_get_requeue_data(request.user))
+        raw_date = request.query_params.get("date")
+        parsed_date = _parse_optional_attendance_date(raw_date) if raw_date else None
+        return Response(_get_requeue_data(request.user, attendance_date=parsed_date))
 
 
 class RequeuePickView(APIView):
@@ -3029,13 +3166,22 @@ class RequeuePickView(APIView):
                 "You can only reassign postponed slots in your own group."
             )
 
-        queue_data = _get_requeue_data(request.user)
-        eligible_ids = {
-            uuid.UUID(item["intern_id"]) for item in queue_data["candidates"]
+        queue_data = _get_requeue_data(request.user, attendance_date=day.date)
+        requeue_ids = {
+            uuid.UUID(item["intern_id"]) for item in queue_data["requeue_candidates"]
         }
+        present_ids = {
+            uuid.UUID(item["intern_id"]) for item in queue_data["present_candidates"]
+        }
+        has_postponed = bool(queue_data["postponed_slots"])
+        eligible_ids = (
+            requeue_ids
+            if (requeue_ids and has_postponed)
+            else (requeue_ids | present_ids)
+        )
         if not eligible_ids:
             raise ValidationError(
-                "There are no postponed or needs-improvement interns available to pick."
+                "No postponed students found and no interns are marked present. Mark attendance first."
             )
 
         raw_intern_id = request.data.get("intern_id") or request.data.get("internId")
@@ -3053,7 +3199,7 @@ class RequeuePickView(APIView):
                 )
             if intern_uuid not in eligible_ids:
                 raise ValidationError({
-                    "intern_id": "Choose an intern from the postponed or needs-improvement list."
+                    "intern_id": "Choose an intern from the postponed/needs-improvement queue or present list."
                 })
         else:
             assigned_on_day = set(
@@ -3061,10 +3207,13 @@ class RequeuePickView(APIView):
                 .exclude(pk=slot.pk)
                 .values_list("intern_id", flat=True)
             )
-            pool_ids = [uid for uid in eligible_ids if uid not in assigned_on_day]
+            primary_pool = requeue_ids if requeue_ids else present_ids
+            pool_ids = [uid for uid in primary_pool if uid not in assigned_on_day]
+            if not pool_ids and not has_postponed and present_ids:
+                pool_ids = [uid for uid in present_ids if uid not in assigned_on_day]
             if not pool_ids:
                 raise ValidationError(
-                    "All interns in the postponed/needs-improvement list already have a slot on this day."
+                    "All eligible interns already have a slot on this day."
                 )
             chosen_id = random.choice(pool_ids)
             intern = get_object_or_404(User, pk=chosen_id)

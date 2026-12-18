@@ -929,3 +929,73 @@ class HubAPITests(APITestCase):
         self.assertEqual(s_page2.status_code, 200)
         self.assertIsNotNone(s_page2.data["previous"])
         self.assertEqual(self.admin_client.get("/api/sessions/?page=99&page_size=2").status_code, 404)
+
+    def test_daily_attendance_and_requeue_present_fallback(self):
+        self._create_advisors_and_interns()
+        today = timezone.localdate()
+        day1 = today + timedelta(days=3)
+
+        # Create normal session with open slots and no postponed/needs-improvement interns
+        s1 = self.admin_client.post("/api/sessions/", {"date": day1.isoformat(), "day_type": "normal"}, format="json").data
+
+        # Intern cannot access /api/attendance/
+        self.assertEqual(self.intern1_client.get("/api/attendance/").status_code, 403)
+
+        # Picking before any postponed or present interns fails cleanly
+        empty_pick = self.advisor1_client.post(
+            "/api/requeue/pick/",
+            {"session_id": s1["id"], "slot_id": s1["slots"][0]["id"]},
+            format="json",
+        )
+        self.assertEqual(empty_pick.status_code, 400)
+
+        # Advisor1 sees only own 2 interns in /api/attendance/ even on dates without a session
+        adv_att = self.advisor1_client.get(f"/api/attendance/?date={today.isoformat()}")
+        self.assertEqual(adv_att.status_code, 200)
+        self.assertEqual(adv_att.data["total_count"], 2)
+
+        # Advisor1 cannot mark attendance for Advisor2's intern
+        self.assertEqual(
+            self.advisor1_client.put(
+                "/api/attendance/",
+                {"date": today.isoformat(), "present_ids": [self.int1_id, self.int3_id]},
+                format="json",
+            ).status_code,
+            403,
+        )
+
+        # Advisor1 marks int1 present for day1
+        marked = self.advisor1_client.put(
+            "/api/attendance/",
+            {"date": day1.isoformat(), "present_ids": [self.int1_id]},
+            format="json",
+        )
+        self.assertEqual(marked.status_code, 200)
+        self.assertEqual(marked.data["present_count"], 1)
+
+        # With zero postponed/needs-improvement interns, /api/requeue/ falls back to present interns
+        q = self.advisor1_client.get(f"/api/requeue/?date={day1.isoformat()}")
+        self.assertEqual(q.status_code, 200)
+        self.assertEqual(q.data["pool_mode"], "present")
+        self.assertEqual([c["intern_id"] for c in q.data["candidates"]], [self.int1_id])
+
+        # Advisor1 can pick from present interns into open slot
+        picked = self.advisor1_client.post(
+            "/api/requeue/pick/",
+            {"session_id": s1["id"], "slot_id": s1["slots"][0]["id"]},
+            format="json",
+        )
+        self.assertEqual(picked.status_code, 200)
+        self.assertEqual(picked.data["picked_intern_id"], self.int1_id)
+
+        # Admin sees all 3 interns in /api/attendance/ and marks int3 present too
+        adm_att = self.admin_client.get(f"/api/attendance/?date={day1.isoformat()}")
+        self.assertEqual(adm_att.data["total_count"], 3)
+        self.assertEqual(adm_att.data["present_count"], 1)
+        adm_mark = self.admin_client.put(
+            "/api/attendance/",
+            {"date": day1.isoformat(), "present_ids": [self.int1_id, self.int3_id]},
+            format="json",
+        )
+        self.assertEqual(adm_mark.status_code, 200)
+        self.assertEqual(adm_mark.data["present_count"], 2)
