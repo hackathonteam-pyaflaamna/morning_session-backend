@@ -352,18 +352,27 @@ class ScrumTeamMemberSerializer(serializers.ModelSerializer):
 
 
 class ScrumTeamSerializer(serializers.ModelSerializer):
+    advisor_id = serializers.UUIDField(read_only=True)
+    advisor_name = serializers.SerializerMethodField()
     leader_id = serializers.UUIDField(read_only=True)
     leader_name = serializers.CharField(source="leader.full_name", read_only=True)
     members = ScrumTeamMemberSerializer(many=True, read_only=True)
 
     class Meta:
         model = ScrumTeam
-        fields = ("id", "name", "leader_id", "leader_name", "members")
+        fields = ("id", "name", "advisor_id", "advisor_name", "leader_id", "leader_name", "members")
+
+    def get_advisor_name(self, obj):
+        if obj.advisor_id and obj.advisor.user_id:
+            return obj.advisor.user.full_name
+        return "Unassigned"
 
 
 class ScrumAllocationSerializer(serializers.ModelSerializer):
     generated_by = serializers.SerializerMethodField()
     teams = ScrumTeamSerializer(many=True, read_only=True)
+    unassigned_count = serializers.SerializerMethodField()
+    unassigned_interns = serializers.SerializerMethodField()
 
     class Meta:
         model = ScrumAllocation
@@ -374,11 +383,51 @@ class ScrumAllocationSerializer(serializers.ModelSerializer):
             "generated_at",
             "generated_by",
             "total_students",
+            "unassigned_count",
+            "unassigned_interns",
             "teams",
         )
 
     def get_generated_by(self, obj):
         return obj.generated_by.full_name if obj.generated_by else None
+
+    def _get_unassigned_profiles(self, obj):
+        cached = getattr(obj, "_cached_unassigned_profiles", None)
+        if cached is not None:
+            return cached
+        assigned_ids = {
+            member.pk
+            for team in obj.teams.all()
+            for member in team.members.all()
+        }
+        profiles = list(
+            InternProfile.objects.filter(
+                active=True,
+                user__is_active=True,
+            )
+            .exclude(user_id__in=assigned_ids)
+            .select_related("user", "advisor__user")
+            .order_by("advisor__queue_order", "rotation_order", "user__first_name")
+        )
+        obj._cached_unassigned_profiles = profiles
+        return profiles
+
+    def get_unassigned_count(self, obj):
+        return len(self._get_unassigned_profiles(obj))
+
+    def get_unassigned_interns(self, obj):
+        return [
+            {
+                "id": str(profile.user_id),
+                "name": profile.user.full_name,
+                "email": profile.user.email,
+                "advisor_id": str(profile.advisor_id) if profile.advisor_id else None,
+                "advisor_name": (
+                    profile.advisor.user.full_name if profile.advisor_id else None
+                ),
+            }
+            for profile in self._get_unassigned_profiles(obj)
+        ]
 
 
 class PresentationEvaluationSerializer(serializers.ModelSerializer):

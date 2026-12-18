@@ -1,5 +1,6 @@
 from datetime import timedelta
 
+from django.db import transaction
 from django.db.models import Count
 from django.utils import timezone
 
@@ -102,7 +103,13 @@ def create_session_day(day_date, actor, day_type=SessionDay.DayType.NORMAL):
     return day, created
 
 
-def generate_sessions(start_date, end_date, actor, day_type=SessionDay.DayType.NORMAL):
+def generate_sessions(
+    start_date,
+    end_date,
+    actor,
+    day_type=SessionDay.DayType.NORMAL,
+    auto_fill=True,
+):
     working_days = set(get_settings().working_days)
     created_days = []
     current = start_date
@@ -111,10 +118,89 @@ def generate_sessions(start_date, end_date, actor, day_type=SessionDay.DayType.N
         if current.weekday() in working_days:
             day, created = create_session_day(current, actor, day_type)
             if created:
+                if auto_fill and day.day_type == SessionDay.DayType.NORMAL:
+                    auto_fill_session_day(day, actor)
                 created_days.append(day)
         current += timedelta(days=1)
 
     return created_days
+
+
+def cycle_opportunity_counts(cycle):
+    return dict(
+        SessionSlot.objects.filter(
+            day__cycle=cycle,
+            status__in=(
+                SessionSlot.Status.ASSIGNED,
+                SessionSlot.Status.ACKNOWLEDGED,
+                SessionSlot.Status.PRESENTED,
+            ),
+        )
+        .exclude(intern__isnull=True)
+        .values("intern_id")
+        .annotate(total=Count("id"))
+        .values_list("intern_id", "total")
+    )
+
+
+def auto_fill_session_day(day, actor, advisor_user=None):
+    """Fill open slots on a normal day by equal opportunity, advisor queue, and intern rotation."""
+    if day.day_type != SessionDay.DayType.NORMAL or day.status in (
+        SessionDay.Status.LOCKED,
+        SessionDay.Status.COMPLETED,
+    ):
+        return []
+
+    assigned_slots = []
+    with transaction.atomic():
+        day = SessionDay.objects.select_for_update().get(pk=day.pk)
+        cycle = day.cycle or get_active_cycle()
+        opportunity_counts = cycle_opportunity_counts(cycle)
+
+        assigned_ids = set(
+            day.slots.exclude(intern__isnull=True).values_list("intern_id", flat=True)
+        )
+
+        candidates = InternProfile.objects.filter(
+            active=True,
+            user__is_active=True,
+            advisor__active=True,
+        ).select_related("user", "advisor")
+
+        if advisor_user and getattr(advisor_user, "role", None) == User.Role.ADVISOR:
+            candidates = candidates.filter(advisor__user=advisor_user)
+
+        ordered_candidates = sorted(
+            (profile for profile in candidates if profile.user_id not in assigned_ids),
+            key=lambda profile: (
+                opportunity_counts.get(profile.user_id, 0),
+                profile.advisor.queue_order,
+                profile.rotation_order,
+                str(profile.user_id),
+            ),
+        )
+
+        open_slots = list(
+            day.slots.select_for_update()
+            .filter(intern__isnull=True)
+            .order_by("position")
+        )
+
+        for slot, profile in zip(open_slots, ordered_candidates):
+            slot.intern = profile.user
+            slot.status = SessionSlot.Status.ASSIGNED
+            slot.assigned_by = actor
+            slot.save(update_fields=("intern", "status", "assigned_by", "updated_at"))
+            assigned_slots.append(slot)
+
+            create_notice(
+                profile.user,
+                "You are scheduled for a morning session",
+                f"{day.date} · {slot.type}",
+                "/sessions",
+            )
+
+    return assigned_slots
 
 
 def cycle_presented_counts(cycle):

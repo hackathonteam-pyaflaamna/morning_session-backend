@@ -62,6 +62,7 @@ from .serializers import (
     SessionSlotSerializer,
 )
 from .services import (
+    auto_fill_session_day,
     create_notice,
     create_session_day,
     cycle_presented_counts,
@@ -184,6 +185,10 @@ class SessionDayViewSet(viewsets.ModelViewSet):
         if not created:
             raise ValidationError({"date": "A session already exists on this date."})
 
+        if parse_bool(request.data.get("auto_fill", False), "auto_fill") if "auto_fill" in request.data else False:
+            auto_fill_session_day(day, request.user)
+            day.refresh_from_db()
+
         data = self.get_serializer(day).data
         return Response(data, status=status.HTTP_201_CREATED)
 
@@ -205,11 +210,14 @@ class GenerateSessionsView(APIView):
             raise ValidationError({"to": "Date ranges cannot exceed 366 days."})
 
         day_type = parse_day_type(request.data.get("day_type"))
+        raw_auto_fill = request.data.get("auto_fill", True)
+        auto_fill = parse_bool(raw_auto_fill, "auto_fill")
         created_days = generate_sessions(
             start,
             end,
             request.user,
             day_type,
+            auto_fill=auto_fill,
         )
 
         return Response(
@@ -466,57 +474,10 @@ class AutoFillSessionView(APIView):
                 "Use the picker to fill a random-pick session."
             )
 
-        assigned_slots = []
-
         with transaction.atomic():
             day = SessionDay.objects.select_for_update().get(pk=day.pk)
             ensure_day_editable(day)
-
-            cycle = day.cycle or get_active_cycle()
-            presented_counts = cycle_presented_counts(cycle)
-
-            assigned_ids = set(
-                day.slots.exclude(intern__isnull=True)
-                .values_list("intern_id", flat=True)
-            )
-
-            candidates = InternProfile.objects.filter(
-                active=True,
-                user__is_active=True,
-                advisor__active=True,
-            ).select_related("user", "advisor")
-
-            if request.user.role == User.Role.ADVISOR:
-                candidates = candidates.filter(advisor__user=request.user)
-
-            candidates = sorted(
-                (profile for profile in candidates if profile.user_id not in assigned_ids),
-                key=lambda profile: (
-                    presented_counts.get(profile.user_id, 0),
-                    profile.advisor.queue_order,
-                    profile.rotation_order,
-                ),
-            )
-
-            open_slots = list(
-                day.slots.select_for_update()
-                .filter(intern__isnull=True)
-                .order_by("position")
-            )
-
-            for slot, profile in zip(open_slots, candidates):
-                slot.intern = profile.user
-                slot.status = SessionSlot.Status.ASSIGNED
-                slot.assigned_by = request.user
-                slot.save(update_fields=("intern", "status", "assigned_by", "updated_at"))
-                assigned_slots.append(slot)
-
-                create_notice(
-                    profile.user,
-                    "You are scheduled for a morning session",
-                    f"{day.date} · {slot.type}",
-                    "/sessions",
-                )
+            assigned_slots = auto_fill_session_day(day, request.user, advisor_user=request.user)
 
         record_audit(
             request.user,
@@ -2389,17 +2350,84 @@ def parse_optional_date(raw_value, field="date"):
     return parsed
 
 
+def _fetch_scrum_allocation(week_key=None, pk=None):
+    qs = ScrumAllocation.objects.select_related("generated_by").prefetch_related(
+        "teams__advisor__user",
+        "teams__leader",
+        "teams__members__intern_profile",
+    )
+    if pk is not None:
+        return qs.get(pk=pk)
+    return qs.filter(week_key=week_key).first()
+
+
+def _build_advisor_grouped_scrum_teams(allocation):
+    profiles = list(
+        InternProfile.objects.filter(
+            active=True,
+            user__is_active=True,
+        )
+        .select_related("user", "advisor__user")
+        .order_by("advisor__queue_order", "rotation_order", "user__first_name")
+    )
+    total = len(profiles)
+    if total == 0:
+        raise ValidationError({
+            "detail": "No active interns available to generate teams."
+        })
+
+    grouped = {}
+    group_order = []
+    for profile in profiles:
+        adv_key = profile.advisor_id if profile.advisor_id else "__none__"
+        if adv_key not in grouped:
+            grouped[adv_key] = (profile.advisor, [])
+            group_order.append(adv_key)
+        grouped[adv_key][1].append(profile.user)
+
+    # Sort advisor groups by queue_order, keeping unassigned interns last
+    group_order.sort(
+        key=lambda k: (
+            1 if k == "__none__" else 0,
+            grouped[k][0].queue_order if grouped[k][0] else 9999,
+        )
+    )
+
+    team_position = 1
+    for adv_key in group_order:
+        advisor_profile, users = grouped[adv_key]
+        random.shuffle(users)
+        group_total = len(users)
+        group_teams = max(1, math.ceil(group_total / 6))
+        base_size = group_total // group_teams
+        extra_count = group_total % group_teams
+
+        cursor = 0
+        for idx in range(group_teams):
+            size = base_size + (1 if idx < extra_count else 0)
+            members = users[cursor : cursor + size]
+            cursor += size
+            leader = random.choice(members)
+
+            team = ScrumTeam.objects.create(
+                allocation=allocation,
+                advisor=advisor_profile,
+                position=team_position,
+                name=f"Team {team_position:02d}",
+                leader=leader,
+            )
+            team.members.set(members)
+            team_position += 1
+
+    return total, team_position - 1
+
+
 class ScrumTeamsView(APIView):
     permission_classes = (IsAuthenticated,)
 
     def get(self, request):
         week_key, _, _ = parse_week_key(request.query_params.get("week"))
-        allocation = (
-            ScrumAllocation.objects.select_related("generated_by")
-            .prefetch_related("teams__leader", "teams__members__intern_profile")
-            .filter(week_key=week_key)
-            .first()
-        )
+        allocation = _fetch_scrum_allocation(week_key=week_key)
         if not allocation:
             return Response(None)
         return Response(ScrumAllocationSerializer(allocation).data)
@@ -2411,54 +2439,28 @@ class ScrumGenerateView(APIView):
     def post(self, request):
         raw_week = request.data.get("week_key") or request.data.get("weekKey")
         week_key, week_number, date_range = parse_week_key(raw_week)
+        regenerate = parse_bool(request.data.get("regenerate", False), "regenerate")
 
         try:
             with transaction.atomic():
-                if ScrumAllocation.objects.filter(week_key=week_key).exists():
-                    raise ValidationError({
-                        "week_key": f"Teams have already been generated for Week {week_number}."
-                    })
-
-                active_users = [
-                    profile.user
-                    for profile in InternProfile.objects.filter(
-                        active=True,
-                        user__is_active=True,
-                    ).select_related("user")
-                ]
-                total = len(active_users)
-                if total == 0:
-                    raise ValidationError({
-                        "detail": "No active interns available to generate teams."
-                    })
-
-                random.shuffle(active_users)
-                team_count = max(1, math.ceil(total / 6))
-                base_size = total // team_count
-                extra_count = total % team_count
+                existing = ScrumAllocation.objects.filter(week_key=week_key).first()
+                if existing:
+                    if not regenerate:
+                        raise ValidationError({
+                            "week_key": f"Teams have already been generated for Week {week_number}."
+                        })
+                    existing.delete()
 
                 allocation = ScrumAllocation.objects.create(
                     week_key=week_key,
                     week_number=week_number,
                     date_range=date_range,
-                    total_students=total,
+                    total_students=0,
                     generated_by=request.user,
                 )
-
-                cursor = 0
-                for idx in range(team_count):
-                    size = base_size + (1 if idx < extra_count else 0)
-                    members = active_users[cursor : cursor + size]
-                    cursor += size
-                    leader = random.choice(members)
-
-                    team = ScrumTeam.objects.create(
-                        allocation=allocation,
-                        position=idx + 1,
-                        name=f"Team {idx + 1:02d}",
-                        leader=leader,
-                    )
-                    team.members.set(members)
+                total, team_count = _build_advisor_grouped_scrum_teams(allocation)
+                allocation.total_students = total
+                allocation.save(update_fields=("total_students",))
         except IntegrityError:
             raise ValidationError({
                 "week_key": f"Teams have already been generated for Week {week_number}."
@@ -2466,7 +2468,7 @@ class ScrumGenerateView(APIView):
 
         record_audit(
             request.user,
-            "scrum.generated",
+            "scrum.regenerated" if regenerate else "scrum.generated",
             "scrum_allocation",
             allocation.pk,
             after={
@@ -2476,15 +2478,219 @@ class ScrumGenerateView(APIView):
             },
         )
 
-        allocation = (
-            ScrumAllocation.objects.select_related("generated_by")
-            .prefetch_related("teams__leader", "teams__members__intern_profile")
-            .get(pk=allocation.pk)
-        )
+        allocation = _fetch_scrum_allocation(pk=allocation.pk)
         return Response(
             ScrumAllocationSerializer(allocation).data,
             status=status.HTTP_201_CREATED,
         )
+
+
+class ScrumAssignNewView(APIView):
+    permission_classes = (IsAdvisorOrAdmin,)
+
+    def post(self, request):
+        raw_week = request.data.get("week_key") or request.data.get("weekKey")
+        week_key, week_number, _ = parse_week_key(raw_week)
+
+        with transaction.atomic():
+            allocation = (
+                ScrumAllocation.objects.select_for_update()
+                .filter(week_key=week_key)
+                .first()
+            )
+            if not allocation:
+                raise ValidationError({
+                    "week_key": f"No Scrum teams have been generated for Week {week_number} yet."
+                })
+
+            assigned_ids = set(
+                ScrumTeam.objects.filter(allocation=allocation).values_list(
+                    "members__id", flat=True
+                )
+            )
+            assigned_ids.discard(None)
+
+            unassigned_profiles = list(
+                InternProfile.objects.filter(
+                    active=True,
+                    user__is_active=True,
+                )
+                .exclude(user_id__in=assigned_ids)
+                .select_related("user", "advisor__user")
+                .order_by("advisor__queue_order", "rotation_order", "user__first_name")
+            )
+            if not unassigned_profiles:
+                raise ValidationError({
+                    "detail": "All active interns are already assigned to Scrum teams for this week."
+                })
+
+            teams = list(
+                ScrumTeam.objects.filter(allocation=allocation)
+                .annotate(member_count=Count("members"))
+                .prefetch_related("members__intern_profile")
+                .order_by("position")
+            )
+            next_position = max((t.position for t in teams), default=0) + 1
+
+            added_count = 0
+            for profile in unassigned_profiles:
+                matching = [
+                    t for t in teams if t.advisor_id == profile.advisor_id
+                ]
+                if not matching:
+                    # Legacy allocations created before ScrumTeam.advisor existed have advisor_id=None.
+                    matching = [
+                        t
+                        for t in teams
+                        if t.advisor_id is None
+                        and any(
+                            getattr(m, "intern_profile", None)
+                            and m.intern_profile.advisor_id == profile.advisor_id
+                            for m in t.members.all()
+                        )
+                    ]
+                if not matching:
+                    legacy_pool = [t for t in teams if t.advisor_id is None]
+                    if legacy_pool and all(t.advisor_id is None for t in teams):
+                        matching = legacy_pool
+
+                if matching:
+                    # Pick the team under the same advisor with room / fewest members.
+                    target_team = min(
+                        matching,
+                        key=lambda t: (t.member_count, t.position),
+                    )
+                    target_team.members.add(profile.user)
+                    target_team.member_count += 1
+                else:
+                    target_team = ScrumTeam.objects.create(
+                        allocation=allocation,
+                        advisor=profile.advisor,
+                        position=next_position,
+                        name=f"Team {next_position:02d}",
+                        leader=profile.user,
+                    )
+                    target_team.members.add(profile.user)
+                    target_team.member_count = 1
+                    teams.append(target_team)
+                    next_position += 1
+
+                added_count += 1
+                create_notice(
+                    profile.user,
+                    f"Added to Morning Scrum {target_team.name}",
+                    f"Week {allocation.week_number} · {allocation.date_range}",
+                    "/scrum",
+                )
+
+            total_members = (
+                User.objects.filter(scrum_teams__allocation=allocation)
+                .distinct()
+                .count()
+            )
+            allocation.total_students = total_members
+            allocation.save(update_fields=("total_students",))
+
+        record_audit(
+            request.user,
+            "scrum.interns_assigned",
+            "scrum_allocation",
+            allocation.pk,
+            after={"week_key": week_key, "added_count": added_count},
+        )
+
+        allocation = _fetch_scrum_allocation(pk=allocation.pk)
+        return Response(ScrumAllocationSerializer(allocation).data)
+
+
+class ScrumTeamUpdateView(APIView):
+    permission_classes = (IsAdvisorOrAdmin,)
+
+    def patch(self, request, team_id):
+        team = get_object_or_404(
+            ScrumTeam.objects.select_related("allocation", "advisor__user").prefetch_related(
+                "members__intern_profile"
+            ),
+            pk=team_id,
+        )
+        if request.user.role == User.Role.ADVISOR:
+            is_advisor_team = team.advisor_id == request.user.pk or any(
+                getattr(m, "intern_profile", None)
+                and m.intern_profile.advisor_id == request.user.pk
+                for m in team.members.all()
+            )
+            if not is_advisor_team:
+                raise PermissionDenied("You can only edit Scrum teams in your own advisor group.")
+
+        with transaction.atomic():
+            team = ScrumTeam.objects.select_for_update().get(pk=team.pk)
+            allocation = ScrumAllocation.objects.select_for_update().get(pk=team.allocation_id)
+
+            if "name" in request.data:
+                clean_name = str(request.data.get("name") or "").strip()
+                if not clean_name:
+                    raise ValidationError({"name": "Provide a team name."})
+                team.name = clean_name[:40]
+
+            raw_members = request.data.get("member_ids") or request.data.get("memberIds")
+            if raw_members is not None:
+                if not isinstance(raw_members, list) or len(raw_members) == 0:
+                    raise ValidationError({"member_ids": "Select at least one team member."})
+                member_uuids = [parse_uuid(uid, "member_ids") for uid in raw_members]
+                members_qs = InternProfile.objects.filter(
+                    user_id__in=member_uuids,
+                    active=True,
+                    user__is_active=True,
+                ).select_related("user")
+                if request.user.role == User.Role.ADVISOR:
+                    members_qs = members_qs.filter(advisor__user=request.user)
+                elif team.advisor_id:
+                    invalid_other_advisor = members_qs.exclude(advisor_id=team.advisor_id).exists()
+                    if invalid_other_advisor:
+                        raise ValidationError({
+                            "member_ids": "All members in this Scrum team must belong to the same advisor."
+                        })
+                profiles = list(members_qs)
+                if len(profiles) != len(set(member_uuids)):
+                    raise ValidationError({"member_ids": "One or more selected interns are invalid for this team."})
+                selected_users = [p.user for p in profiles]
+                moved_ids = {u.pk for u in selected_users}
+                # Remove selected interns from any other team in the same week before assigning here.
+                for other_team in ScrumTeam.objects.filter(allocation=allocation).exclude(pk=team.pk):
+                    other_team.members.remove(*selected_users)
+                    if other_team.leader_id in moved_ids:
+                        replacement = other_team.members.first()
+                        if replacement:
+                            other_team.leader = replacement
+                            other_team.save(update_fields=("leader",))
+                team.members.set(selected_users)
+            else:
+                selected_users = list(team.members.all())
+
+            raw_leader = request.data.get("leader_id") or request.data.get("leaderId")
+            if raw_leader is not None:
+                leader_uuid = parse_uuid(raw_leader, "leader_id")
+                if not any(u.pk == leader_uuid for u in selected_users):
+                    raise ValidationError({"leader_id": "Scrum leader must be a member of the team."})
+                team.leader_id = leader_uuid
+            elif team.leader_id not in {u.pk for u in selected_users} and selected_users:
+                team.leader = selected_users[0]
+
+            team.save()
+            allocation.total_students = (
+                User.objects.filter(scrum_teams__allocation=allocation).distinct().count()
+            )
+            allocation.save(update_fields=("total_students",))
+
+        record_audit(
+            request.user,
+            "scrum.team_updated",
+            "scrum_team",
+            team.pk,
+            after={"name": team.name, "leader_id": str(team.leader_id)},
+        )
+        refreshed = _fetch_scrum_allocation(pk=allocation.pk)
+        return Response(ScrumAllocationSerializer(refreshed).data)
 
 
 class PresentationViewSet(viewsets.ModelViewSet):

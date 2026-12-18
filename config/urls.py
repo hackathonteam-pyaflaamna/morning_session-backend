@@ -40,7 +40,9 @@ from hub.views import (
     PresentationViewSet,
     RequeueListView,
     RequeuePickView,
+    ScrumAssignNewView,
     ScrumGenerateView,
+    ScrumTeamUpdateView,
     ScrumTeamsView,
     SessionDayViewSet,
     SessionUnlockView,
@@ -109,6 +111,8 @@ urlpatterns = [
 
     path("api/scrum/teams/", ScrumTeamsView.as_view(), name="scrum_teams"),
     path("api/scrum/teams/generate/", ScrumGenerateView.as_view(), name="scrum_generate"),
+    path("api/scrum/teams/assign-new/", ScrumAssignNewView.as_view(), name="scrum_assign_new"),
+    path("api/scrum/teams/<uuid:team_id>/", ScrumTeamUpdateView.as_view(), name="scrum_team_update"),
 
     path(
         "api/presentations/<uuid:pk>/schedule/",

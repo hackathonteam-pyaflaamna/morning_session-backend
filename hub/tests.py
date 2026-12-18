@@ -629,18 +629,66 @@ class HubAPITests(APITestCase):
         self.assertEqual(gen.status_code, 201)
         self.assertEqual(gen.data["week_key"], week_key)
         self.assertEqual(gen.data["total_students"], 3)
-        self.assertEqual(len(gen.data["teams"]), 1)
-        self.assertEqual(len(gen.data["teams"][0]["members"]), 3)
+        self.assertEqual(gen.data["unassigned_count"], 0)
+        # Divided strictly by advisor: adv1 (2 interns) and adv2 (1 intern)
+        self.assertEqual(len(gen.data["teams"]), 2)
+        for team in gen.data["teams"]:
+            member_advisors = {m["advisor_id"] for m in team["members"]}
+            self.assertEqual(len(member_advisors), 1)
+            self.assertEqual(member_advisors, {str(team["advisor_id"])})
 
-        # Cannot generate twice for same week
+        # Cannot generate twice for same week without regenerate=True
         self.assertEqual(
             self.admin_client.post("/api/scrum/teams/generate/", {"week_key": week_key}, format="json").status_code,
             400,
         )
 
+        # Assign a new intern under advisor1 -> detected as unassigned
+        new_int = self.admin_client.post(
+            "/api/interns/",
+            {"name": "New Intern", "email": "newscrum@test.com", "password": "StrongPass123!", "advisor_id": self.adv1_id},
+            format="json",
+        )
+        self.assertEqual(new_int.status_code, 201)
         fetched = self.intern1_client.get(f"/api/scrum/teams/?week={week_key}")
         self.assertEqual(fetched.status_code, 200)
-        self.assertEqual(fetched.data["week_key"], week_key)
+        self.assertEqual(fetched.data["unassigned_count"], 1)
+
+        # Option 1: Add new intern to existing advisor-matched team
+        added = self.admin_client.post(
+            "/api/scrum/teams/assign-new/",
+            {"week_key": week_key},
+            format="json",
+        )
+        self.assertEqual(added.status_code, 200)
+        self.assertEqual(added.data["total_students"], 4)
+        self.assertEqual(added.data["unassigned_count"], 0)
+        adv1_teams = [t for t in added.data["teams"] if str(t["advisor_id"]) == self.adv1_id]
+        self.assertEqual(len(adv1_teams), 1)
+        self.assertEqual(len(adv1_teams[0]["members"]), 3)
+
+        # Option 2: Regenerate all scrum teams for the week
+        regen = self.admin_client.post(
+            "/api/scrum/teams/generate/",
+            {"week_key": week_key, "regenerate": True},
+            format="json",
+        )
+        self.assertEqual(regen.status_code, 201)
+        self.assertEqual(regen.data["total_students"], 4)
+        self.assertEqual(len(regen.data["teams"]), 2)
+
+        # Edit existing scrum team (change team name & leader)
+        target_team = next(t for t in regen.data["teams"] if str(t["advisor_id"]) == self.adv1_id)
+        new_leader = next(m for m in target_team["members"] if m["id"] != target_team["leader_id"])
+        edited = self.advisor1_client.patch(
+            f"/api/scrum/teams/{target_team['id']}/",
+            {"name": "Alpha Group", "leader_id": new_leader["id"]},
+            format="json",
+        )
+        self.assertEqual(edited.status_code, 200)
+        edited_team = next(t for t in edited.data["teams"] if t["id"] == target_team["id"])
+        self.assertEqual(edited_team["name"], "Alpha Group")
+        self.assertEqual(edited_team["leader_id"], new_leader["id"])
 
     def test_presentations_endpoints(self):
         self._create_advisors_and_interns()
@@ -999,3 +1047,61 @@ class HubAPITests(APITestCase):
         )
         self.assertEqual(adm_mark.status_code, 200)
         self.assertEqual(adm_mark.data["present_count"], 2)
+
+    def test_auto_generate_morning_session_advisor_balance_cycle(self):
+        self._create_advisors_and_interns()
+        # Advisor1 starts with 2 interns; add 4 more (6 total). Advisor2 starts with 1; add 5 more (6 total).
+        for idx in range(4):
+            self.assertEqual(
+                self.admin_client.post(
+                    "/api/interns/",
+                    {"name": f"Adv1 Extra{idx}", "email": f"a1ex{idx}@test.com", "password": "StrongPass123!", "advisor_id": self.adv1_id},
+                    format="json",
+                ).status_code,
+                201,
+            )
+        for idx in range(5):
+            self.assertEqual(
+                self.admin_client.post(
+                    "/api/interns/",
+                    {"name": f"Adv2 Extra{idx}", "email": f"a2ex{idx}@test.com", "password": "StrongPass123!", "advisor_id": self.adv2_id},
+                    format="json",
+                ).status_code,
+                201,
+            )
+
+        # Find two consecutive working days (Mon-Sat)
+        start = timezone.localdate() + timedelta(days=1)
+        while start.weekday() == 6 or (start + timedelta(days=1)).weekday() == 6:
+            start += timedelta(days=1)
+        end = start + timedelta(days=1)
+
+        gen = self.admin_client.post(
+            "/api/sessions/generate/",
+            {"from": start.isoformat(), "to": end.isoformat(), "day_type": "normal"},
+            format="json",
+        )
+        self.assertEqual(gen.status_code, 201)
+        self.assertEqual(gen.data["created_count"], 2)
+
+        d1_slots = gen.data["sessions"][0]["slots"]
+        d2_slots = gen.data["sessions"][1]["slots"]
+
+        adv1_name = User.objects.get(pk=self.adv1_id).full_name
+        adv2_name = User.objects.get(pk=self.adv2_id).full_name
+
+        # Day 1 (9 slots): Adv1 (6 interns) + Adv2 first 3 interns -> Adv2 has 3 balance interns left
+        d1_advisors = [s["advisor_name"] for s in d1_slots]
+        self.assertEqual(d1_advisors[:6], [adv1_name] * 6)
+        self.assertEqual(d1_advisors[6:], [adv2_name] * 3)
+
+        # Day 2 (9 slots): Adv2's 3 balance interns first, then cycle repeats back to Adv1's 6 interns
+        d2_advisors = [s["advisor_name"] for s in d2_slots]
+        self.assertEqual(d2_advisors[:3], [adv2_name] * 3)
+        self.assertEqual(d2_advisors[3:], [adv1_name] * 6)
+
+        # Verify equal opportunity across all 12 interns (each got 1 or 2 slots, max diff <= 1)
+        all_assigned = [s["intern_id"] for s in d1_slots + d2_slots]
+        counts = {uid: all_assigned.count(uid) for uid in set(all_assigned)}
+        self.assertEqual(len(counts), 12)
+        self.assertLessEqual(max(counts.values()) - min(counts.values()), 1)

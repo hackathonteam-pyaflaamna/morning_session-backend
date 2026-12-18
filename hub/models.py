@@ -590,6 +590,13 @@ class ScrumTeam(models.Model):
         related_name="teams",
         on_delete=models.CASCADE,
     )
+    advisor = models.ForeignKey(
+        AdvisorProfile,
+        related_name="scrum_teams",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+    )
     position = models.PositiveSmallIntegerField(default=1)
     name = models.CharField(max_length=40)
     leader = models.ForeignKey(
